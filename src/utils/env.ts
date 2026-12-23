@@ -45,7 +45,10 @@ const envSchema = z
       .min(32, 'JWT_SECRET must be at least 32 characters')
       .default(DEV_DEFAULT_JWT_SECRET),
     JWT_EXPIRES_IN: z.string().min(1).default('7d'),
-    STORAGE_DIR: z.string().min(1).default('./storage/cad-files'),
+    STORAGE_DIR: z
+      .string()
+      .min(1)
+      .default(process.env.VERCEL === '1' ? '/tmp/cad-files' : './storage/cad-files'),
     MAX_CAD_FILE_BYTES: z.coerce.number().int().positive().default(52428800),
     SIGNED_URL_TTL_SECONDS: z.coerce.number().int().positive().default(300),
 
