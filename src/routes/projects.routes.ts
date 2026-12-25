@@ -14,55 +14,68 @@ export function registerProjectRoutes(
   projectsService: ProjectsService,
 ): void {
   app.get('/api/v1/projects', { preHandler: [authenticate] }, async (request) => {
-    if (!request.auth) {
+    if (!request.auth || !request.supabase) {
       throw unauthorizedError();
     }
 
     const pagination = paginationSchema.parse(request.query);
-    return projectsService.listProjects(request.auth.userId, pagination);
+    return projectsService.listProjects(request.supabase, request.auth.userId, pagination);
   });
 
   app.post('/api/v1/projects', { preHandler: [authenticate] }, async (request, reply) => {
-    if (!request.auth) {
+    if (!request.auth || !request.supabase) {
       throw unauthorizedError();
     }
 
     const input = createProjectSchema.parse(request.body);
-    const result = await projectsService.createProject(request.auth.userId, input);
+    const result = await projectsService.createProject(
+      request.supabase,
+      request.auth.userId,
+      input,
+    );
 
     return reply.status(201).send(result);
   });
 
   app.get('/api/v1/projects/:projectId', { preHandler: [authenticate] }, async (request) => {
-    if (!request.auth) {
+    if (!request.auth || !request.supabase) {
       throw unauthorizedError();
     }
 
     const { projectId } = projectIdParamSchema.parse(request.params);
-    const project = await projectsService.getProjectById(request.auth.userId, projectId);
+    const project = await projectsService.getProjectById(
+      request.supabase,
+      request.auth.userId,
+      projectId,
+    );
 
     return { project };
   });
 
   app.patch('/api/v1/projects/:projectId', { preHandler: [authenticate] }, async (request) => {
-    if (!request.auth) {
+    if (!request.auth || !request.supabase) {
       throw unauthorizedError();
     }
 
     const { projectId } = projectIdParamSchema.parse(request.params);
     const input = updateProjectSchema.parse(request.body);
-    const project = await projectsService.updateProject(request.auth.userId, projectId, input);
+    const project = await projectsService.updateProject(
+      request.supabase,
+      request.auth.userId,
+      projectId,
+      input,
+    );
 
     return { project };
   });
 
   app.delete('/api/v1/projects/:projectId', { preHandler: [authenticate] }, async (request, reply) => {
-    if (!request.auth) {
+    if (!request.auth || !request.supabase) {
       throw unauthorizedError();
     }
 
     const { projectId } = projectIdParamSchema.parse(request.params);
-    await projectsService.deleteProject(request.auth.userId, projectId);
+    await projectsService.deleteProject(request.supabase, request.auth.userId, projectId);
 
     return reply.status(204).send();
   });
@@ -71,12 +84,16 @@ export function registerProjectRoutes(
     '/api/v1/projects/:projectId/original-download-url',
     { preHandler: [authenticate] },
     async (request) => {
-      if (!request.auth) {
+      if (!request.auth || !request.supabase) {
         throw unauthorizedError();
       }
 
       const { projectId } = projectIdParamSchema.parse(request.params);
-      return projectsService.getOriginalDownloadUrl(request.auth.userId, projectId);
+      return projectsService.getOriginalDownloadUrl(
+        request.supabase,
+        request.auth.userId,
+        projectId,
+      );
     },
   );
 }

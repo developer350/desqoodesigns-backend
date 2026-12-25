@@ -1,7 +1,10 @@
 import type { FastifyInstance } from 'fastify';
-import type { MysqlService } from '../services/db.service.js';
+import type { SupabaseService } from '../services/supabase.service.js';
 
-export function registerHealthRoutes(app: FastifyInstance, mysqlService: MysqlService): void {
+export function registerHealthRoutes(
+  app: FastifyInstance,
+  supabaseService: Pick<SupabaseService, 'checkHealth'>,
+): void {
   app.get('/health', async () => {
     return {
       status: 'ok',
@@ -12,16 +15,16 @@ export function registerHealthRoutes(app: FastifyInstance, mysqlService: MysqlSe
 
   app.get('/health/ready', async (_request, reply) => {
     try {
-      await mysqlService.ping();
+      await supabaseService.checkHealth();
       return {
         status: 'ready',
-        database: 'mysql',
+        supabase: 'ok',
         timestamp: new Date().toISOString(),
       };
     } catch {
       return reply.status(503).send({
         status: 'not_ready',
-        database: 'mysql',
+        supabase: 'unreachable',
         timestamp: new Date().toISOString(),
       });
     }

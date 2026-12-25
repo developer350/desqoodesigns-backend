@@ -1,13 +1,18 @@
 import type { FastifyRequest, preHandlerHookHandler } from 'fastify';
-import { jwtVerify, type JWTVerifyGetKey } from 'jose';
+import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { uuidSchema } from '../schemas/common.schema.js';
+import type { SupabaseService } from '../services/supabase.service.js';
 import type { Env } from '../utils/env.js';
 import { unauthorizedError } from '../utils/errors.js';
 
-export const JWT_ISSUER = 'desqoo-cad-studio-lite';
-export const JWT_AUDIENCE = 'authenticated';
-
-export type JwtEnv = Pick<Env, 'JWT_SECRET'>;
+export type JwtEnv = Pick<
+  Env,
+  | 'JWT_VERIFY_MODE'
+  | 'SUPABASE_JWKS_URL'
+  | 'SUPABASE_JWT_ISSUER'
+  | 'SUPABASE_JWT_AUDIENCE'
+  | 'SUPABASE_JWT_SECRET'
+>;
 
 function extractBearerToken(request: FastifyRequest): string {
   const authHeader = request.headers.authorization;
@@ -25,10 +30,25 @@ function extractBearerToken(request: FastifyRequest): string {
 
 export function createAuthPreHandler(
   env: JwtEnv,
+  supabaseService: Pick<SupabaseService, 'createUserClient'>,
   customKeyResolver?: JWTVerifyGetKey,
 ): preHandlerHookHandler {
-  const keyResolver: JWTVerifyGetKey | Uint8Array =
-    customKeyResolver ?? new TextEncoder().encode(env.JWT_SECRET);
+  const isHs256 = env.JWT_VERIFY_MODE === 'hs256';
+  const algorithms: ('ES256' | 'RS256' | 'HS256')[] = isHs256
+    ? ['HS256']
+    : ['ES256', 'RS256'];
+
+  let keyResolver: JWTVerifyGetKey | Uint8Array;
+  if (customKeyResolver) {
+    keyResolver = customKeyResolver;
+  } else if (isHs256) {
+    if (!env.SUPABASE_JWT_SECRET) {
+      throw new Error('SUPABASE_JWT_SECRET is required when JWT_VERIFY_MODE is hs256');
+    }
+    keyResolver = new TextEncoder().encode(env.SUPABASE_JWT_SECRET);
+  } else {
+    keyResolver = createRemoteJWKSet(new URL(env.SUPABASE_JWKS_URL));
+  }
 
   return async function authenticateRequest(request: FastifyRequest): Promise<void> {
     const token = extractBearerToken(request);
@@ -38,9 +58,9 @@ export function createAuthPreHandler(
         token,
         keyResolver as Parameters<typeof jwtVerify>[1],
         {
-          issuer: JWT_ISSUER,
-          audience: JWT_AUDIENCE,
-          algorithms: ['HS256'],
+          issuer: env.SUPABASE_JWT_ISSUER,
+          audience: env.SUPABASE_JWT_AUDIENCE,
+          algorithms,
         },
       );
 
@@ -58,6 +78,7 @@ export function createAuthPreHandler(
         role: typeof payload.role === 'string' ? payload.role : undefined,
         accessToken: token,
       };
+      request.supabase = supabaseService.createUserClient(token);
     } catch (error) {
       if (error instanceof Error && error.name === 'AppError') {
         throw error;

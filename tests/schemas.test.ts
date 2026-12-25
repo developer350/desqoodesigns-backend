@@ -128,45 +128,31 @@ describe('Zod schemas', () => {
   describe('env parsing', () => {
     const baseEnv = {
       NODE_ENV: 'test',
-      DB_CONNECTION: 'mysql',
-      DB_HOST: '127.0.0.1',
-      DB_PORT: '3306',
-      DB_DATABASE: 'desqoo_cad_studio_lite',
-      DB_USERNAME: 'root',
-      DB_PASSWORD: '',
-      JWT_SECRET: 'test-super-secret-jwt-key-32-chars-min',
+      SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_ANON_KEY: 'test-anon-key',
+      JWT_VERIFY_MODE: 'jwks',
     };
 
-    it('defaults TRUST_PROXY to false and supports boolean or hop count', () => {
-      expect(loadEnv(baseEnv).TRUST_PROXY).toBe(false);
+    it('derives default JWKS URL and issuer from SUPABASE_URL and supports TRUST_PROXY', () => {
+      const env = loadEnv({ ...baseEnv, SUPABASE_URL: 'https://example.supabase.co/' });
+      expect(env.SUPABASE_URL).toBe('https://example.supabase.co');
+      expect(env.SUPABASE_JWKS_URL).toBe(
+        'https://example.supabase.co/auth/v1/.well-known/jwks.json',
+      );
+      expect(env.SUPABASE_JWT_ISSUER).toBe('https://example.supabase.co/auth/v1');
+      expect(env.TRUST_PROXY).toBe(false);
+
       expect(loadEnv({ ...baseEnv, TRUST_PROXY: 'true' }).TRUST_PROXY).toBe(true);
       expect(loadEnv({ ...baseEnv, TRUST_PROXY: '2' }).TRUST_PROXY).toBe(2);
       expect(() => loadEnv({ ...baseEnv, TRUST_PROXY: 'invalid' })).toThrow();
     });
 
-    it('rejects default dev JWT_SECRET in production mode', () => {
-      expect(() =>
-        loadEnv({
-          NODE_ENV: 'production',
-        }),
-      ).toThrow();
-    });
-
-    it('rejects JWT_SECRET shorter than 32 chars and insecure production defaults', () => {
-      expect(() =>
-        loadEnv({
-          ...baseEnv,
-          JWT_SECRET: 'too-short-secret-under-32',
-        }),
-      ).toThrow();
-
+    it('rejects hs256 and wildcard CORS_ORIGIN in production mode', () => {
       expect(() =>
         loadEnv({
           ...baseEnv,
           NODE_ENV: 'production',
           CORS_ORIGIN: '*',
-          DB_USERNAME: 'desqoo_app',
-          DB_PASSWORD: 'strong-password',
         }),
       ).toThrow();
 
@@ -175,32 +161,40 @@ describe('Zod schemas', () => {
           ...baseEnv,
           NODE_ENV: 'production',
           CORS_ORIGIN: 'https://cad.desqoo.dev',
-          DB_USERNAME: 'root',
-          DB_PASSWORD: 'strong-password',
+          JWT_VERIFY_MODE: 'hs256',
+          SUPABASE_JWT_SECRET: 'test-super-secret-jwt-key-32-chars-min',
         }),
       ).toThrow();
+    });
 
+    it('requires SUPABASE_JWT_SECRET >= 32 chars when JWT_VERIFY_MODE is hs256', () => {
       expect(() =>
         loadEnv({
           ...baseEnv,
-          NODE_ENV: 'production',
-          CORS_ORIGIN: 'https://cad.desqoo.dev',
-          DB_USERNAME: 'desqoo_app',
-          DB_PASSWORD: '',
+          JWT_VERIFY_MODE: 'hs256',
+          SUPABASE_JWT_SECRET: 'too-short',
         }),
       ).toThrow();
+
+      const validHs256 = loadEnv({
+        ...baseEnv,
+        JWT_VERIFY_MODE: 'hs256',
+        SUPABASE_JWT_SECRET: 'test-super-secret-jwt-key-32-chars-min',
+      });
+      expect(validHs256.JWT_VERIFY_MODE).toBe('hs256');
     });
   });
 
   describe('logger config', () => {
-    it('redacts JWT_SECRET and DB_PASSWORD and strips token query params from req.url', () => {
+    it('redacts Supabase secrets/headers and strips token query params from req.url', () => {
       const config = createLoggerConfig({ LOG_LEVEL: 'info', NODE_ENV: 'production' });
       expect(config).toBeTypeOf('object');
       if (typeof config === 'object' && config !== null) {
         const redact = config.redact as { paths: string[] };
-        expect(redact.paths).toContain('*.JWT_SECRET');
-        expect(redact.paths).toContain('*.DB_PASSWORD');
-        expect(redact.paths).not.toContain('*.SUPABASE_JWT_SECRET');
+        expect(redact.paths).toContain('req.headers.authorization');
+        expect(redact.paths).toContain('req.headers.apikey');
+        expect(redact.paths).toContain('*.SUPABASE_JWT_SECRET');
+        expect(redact.paths).toContain('*.SUPABASE_ANON_KEY');
 
         const reqSerializer = (config.serializers as { req: (r: unknown) => { url: string } }).req;
         const serialized = reqSerializer({

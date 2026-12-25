@@ -1,17 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import type { RowDataPacket } from 'mysql2/promise';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import type { AllocateVersionInput, ConfirmVersionInput } from '../schemas/version.schema.js';
-import type { ProjectVersionRow } from '../types/database.js';
-import { AppError, notFoundError } from '../utils/errors.js';
+import type { Database, ProjectVersionRow } from '../types/database.js';
+import { AppError, notFoundError, unauthorizedError } from '../utils/errors.js';
 import {
-  buildCadStoragePath,
   isValidCadStoragePath,
   MAX_CAD_FILE_BYTES,
   sanitizeStepFilename,
 } from '../utils/step-validator.js';
-import { isMysqlDuplicateError, toIsoTimestamp, type MysqlService } from './db.service.js';
-import type { SignedUploadResult, StorageService } from './storage.service.js';
+import type { SignedUploadResult, SupabaseService } from './supabase.service.js';
 
 export interface AllocateVersionResult {
   versionNumber: number;
@@ -25,105 +23,86 @@ export interface VersionDownloadResult {
   filename: string;
 }
 
-function mapVersionRow(row: ProjectVersionRow): ProjectVersionRow {
-  return {
-    ...row,
-    version_number: Number(row.version_number),
-    size_bytes: Number(row.size_bytes),
-    scale_x: Number(row.scale_x),
-    scale_y: Number(row.scale_y),
-    scale_z: Number(row.scale_z),
-    target_x_mm: Number(row.target_x_mm),
-    target_y_mm: Number(row.target_y_mm),
-    target_z_mm: Number(row.target_z_mm),
-    brep_valid: Boolean(row.brep_valid),
-    created_at: toIsoTimestamp(row.created_at),
-  };
-}
-
 export function createVersionsService(
-  mysqlService: MysqlService,
-  storageService: StorageService,
+  supabaseService: Pick<
+    SupabaseService,
+    'createSignedUploadUrl' | 'createSignedDownloadUrl' | 'verifyStepObjectHeader'
+  >,
 ) {
   return {
     async listVersions(
+      client: SupabaseClient<Database>,
       userId: string,
       projectId: string,
     ): Promise<ProjectVersionRow[]> {
-      let projectRows: (RowDataPacket & { id: string })[];
-      try {
-        projectRows = await mysqlService.query<(RowDataPacket & { id: string })[]>(
-          'SELECT id FROM projects WHERE id = ? AND owner_id = ? LIMIT 1',
-          [projectId, userId],
-        );
-      } catch {
+      const { data: project, error: projectError } = await client
+        .from('projects')
+        .select('id')
+        .eq('id', projectId)
+        .eq('owner_id', userId)
+        .maybeSingle();
+
+      if (projectError) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to verify project');
       }
 
-      if (projectRows.length === 0) {
+      if (!project) {
         throw notFoundError('Project not found');
       }
 
-      try {
-        const rows = await mysqlService.query<(RowDataPacket & ProjectVersionRow)[]>(
-          `SELECT * FROM project_versions
-           WHERE project_id = ? AND owner_id = ?
-           ORDER BY version_number DESC`,
-          [projectId, userId],
-        );
-        return rows.map(mapVersionRow);
-      } catch {
+      const { data, error } = await client
+        .from('project_versions')
+        .select('*')
+        .eq('project_id', projectId)
+        .eq('owner_id', userId)
+        .order('version_number', { ascending: false });
+
+      if (error) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to list project versions');
       }
+
+      return data ?? [];
     },
 
     async allocateVersion(
-      userId: string,
+      client: SupabaseClient<Database>,
+      _userId: string,
       projectId: string,
       input: AllocateVersionInput,
     ): Promise<AllocateVersionResult> {
-      const safeName = sanitizeStepFilename(input.filename ?? 'model.step');
+      const safeName = input.filename ? sanitizeStepFilename(input.filename) : 'model.step';
 
-      const { versionNumber, storagePath } = await mysqlService.withTransaction(async (conn) => {
-        const [rows] = await conn.query<(RowDataPacket & { version_count: number })[]>(
-          'SELECT version_count FROM projects WHERE id = ? AND owner_id = ? FOR UPDATE',
-          [projectId, userId],
-        );
-
-        const project = rows[0];
-        if (!project) {
-          throw notFoundError('Project not found');
-        }
-
-        const nextVersion = Number(project.version_count) + 1;
-        await conn.execute(
-          'UPDATE projects SET version_count = ? WHERE id = ? AND owner_id = ?',
-          [nextVersion, projectId, userId],
-        );
-
-        const allocatedPath = buildCadStoragePath(
-          userId,
-          projectId,
-          'versions',
-          `v${nextVersion}_${safeName}`,
-        );
-
-        return {
-          versionNumber: nextVersion,
-          storagePath: allocatedPath,
-        };
+      const { data, error } = await client.rpc('allocate_project_version', {
+        p_project_id: projectId,
+        p_filename: safeName,
       });
 
-      const upload = await storageService.createSignedUploadUrl(storagePath);
+      if (error) {
+        if (error.code === 'P0002') {
+          throw notFoundError('Project not found');
+        }
+        if (error.code === '42501') {
+          throw unauthorizedError('Authentication required');
+        }
+        throw new AppError('DATABASE_ERROR', 502, 'Failed to allocate project version');
+      }
+
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row) {
+        throw new AppError('DATABASE_ERROR', 502, 'Failed to allocate project version');
+      }
+
+      const upload = await supabaseService.createSignedUploadUrl(client, row.storage_path);
 
       return {
-        versionNumber,
-        storagePath,
+        versionNumber: row.version_number,
+        storagePath: row.storage_path,
         upload,
       };
     },
 
     async confirmVersion(
+      client: SupabaseClient<Database>,
       userId: string,
       projectId: string,
       input: ConfirmVersionInput,
@@ -153,24 +132,22 @@ export function createVersionsService(
         );
       }
 
-      let projectRows: (RowDataPacket & { id: string; version_count: number })[];
-      try {
-        projectRows = await mysqlService.query<
-          (RowDataPacket & { id: string; version_count: number })[]
-        >(
-          'SELECT id, version_count FROM projects WHERE id = ? AND owner_id = ? LIMIT 1',
-          [projectId, userId],
-        );
-      } catch {
+      const { data: project, error: projectError } = await client
+        .from('projects')
+        .select('id, version_count')
+        .eq('id', projectId)
+        .eq('owner_id', userId)
+        .maybeSingle();
+
+      if (projectError) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to verify project');
       }
 
-      const project = projectRows[0];
       if (!project) {
         throw notFoundError('Project not found');
       }
 
-      if (input.versionNumber > Number(project.version_count)) {
+      if (input.versionNumber > project.version_count) {
         throw new AppError(
           'VALIDATION_ERROR',
           400,
@@ -179,7 +156,11 @@ export function createVersionsService(
       }
 
       // Verify uploaded STEP file exists, is within size limit, and starts with ISO-10303-21;
-      const verification = await storageService.verifyStepObjectHeader(input.storagePath);
+      const verification = await supabaseService.verifyStepObjectHeader(
+        client,
+        input.storagePath,
+      );
+
       if (!verification.validHeader) {
         throw new AppError(
           'INVALID_STEP_FILE',
@@ -205,58 +186,33 @@ export function createVersionsService(
         );
       }
 
-      const actualChecksumSha256 = await storageService.computeFileSha256(input.storagePath);
-      if (
-        input.checksumSha256 &&
-        input.checksumSha256.toLowerCase() !== actualChecksumSha256.toLowerCase()
-      ) {
-        throw new AppError(
-          'CHECKSUM_MISMATCH',
-          422,
-          'Uploaded STEP file checksum does not match provided checksumSha256',
-        );
-      }
-
       const versionId = randomUUID();
 
-      try {
-        await mysqlService.withTransaction(async (conn) => {
-          await conn.execute(
-            `INSERT INTO project_versions (
-              id, project_id, owner_id, version_number, label,
-              storage_path, size_bytes, scale_mode,
-              scale_x, scale_y, scale_z,
-              target_x_mm, target_y_mm, target_z_mm,
-              brep_valid, checksum_sha256
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              versionId,
-              projectId,
-              userId,
-              input.versionNumber,
-              input.label ?? null,
-              input.storagePath,
-              actualSize,
-              input.scaleMode,
-              input.scaleX,
-              input.scaleY,
-              input.scaleZ,
-              input.targetXMm,
-              input.targetYMm,
-              input.targetZMm,
-              true,
-              actualChecksumSha256,
-            ],
-          );
+      const { data: inserted, error: insertError } = await client
+        .from('project_versions')
+        .insert({
+          id: versionId,
+          project_id: projectId,
+          owner_id: userId,
+          version_number: input.versionNumber,
+          label: input.label ?? null,
+          storage_path: input.storagePath,
+          size_bytes: actualSize,
+          scale_mode: input.scaleMode,
+          scale_x: input.scaleX,
+          scale_y: input.scaleY,
+          scale_z: input.scaleZ,
+          target_x_mm: input.targetXMm,
+          target_y_mm: input.targetYMm,
+          target_z_mm: input.targetZMm,
+          brep_valid: true,
+          checksum_sha256: input.checksumSha256 ?? null,
+        })
+        .select('*')
+        .single();
 
-          await conn.execute(
-            'UPDATE projects SET current_version_id = ? WHERE id = ? AND owner_id = ?',
-            [versionId, projectId, userId],
-          );
-        });
-      } catch (error) {
-        if (error instanceof AppError) throw error;
-        if (isMysqlDuplicateError(error)) {
+      if (insertError) {
+        if (insertError.code === '23505') {
           throw new AppError(
             'CONFLICT',
             409,
@@ -266,47 +222,54 @@ export function createVersionsService(
         throw new AppError('DATABASE_ERROR', 502, 'Failed to record project version');
       }
 
-      const insertedRows = await mysqlService.query<(RowDataPacket & ProjectVersionRow)[]>(
-        'SELECT * FROM project_versions WHERE id = ? AND owner_id = ? LIMIT 1',
-        [versionId, userId],
-      );
-      const inserted = insertedRows[0];
       if (!inserted) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to fetch confirmed project version');
       }
 
-      return mapVersionRow(inserted);
+      const { error: updateError } = await client
+        .from('projects')
+        .update({ current_version_id: inserted.id })
+        .eq('id', projectId)
+        .eq('owner_id', userId);
+
+      if (updateError) {
+        throw new AppError('DATABASE_ERROR', 502, 'Failed to update project current version');
+      }
+
+      return inserted;
     },
 
     async getVersionDownloadUrl(
+      client: SupabaseClient<Database>,
       userId: string,
       projectId: string,
       versionId: string,
     ): Promise<VersionDownloadResult> {
-      let rows: (RowDataPacket & ProjectVersionRow)[];
-      try {
-        rows = await mysqlService.query<(RowDataPacket & ProjectVersionRow)[]>(
-          'SELECT * FROM project_versions WHERE id = ? AND project_id = ? AND owner_id = ? LIMIT 1',
-          [versionId, projectId, userId],
-        );
-      } catch {
+      const { data: version, error } = await client
+        .from('project_versions')
+        .select('*')
+        .eq('id', versionId)
+        .eq('project_id', projectId)
+        .eq('owner_id', userId)
+        .maybeSingle();
+
+      if (error) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to fetch project version');
       }
 
-      const version = rows[0];
       if (!version) {
         throw notFoundError('Project version not found');
       }
 
       const filename = path.posix.basename(version.storage_path);
-      const downloadUrl = await storageService.createSignedDownloadUrl(
+      const { signedUrl } = await supabaseService.createSignedDownloadUrl(
+        client,
         version.storage_path,
-        undefined,
         filename,
       );
 
       return {
-        downloadUrl,
+        downloadUrl: signedUrl,
         storagePath: version.storage_path,
         filename,
       };

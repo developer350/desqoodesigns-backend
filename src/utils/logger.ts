@@ -1,7 +1,9 @@
 import type { FastifyServerOptions } from 'fastify';
 import type { Env } from './env.js';
 
-export function createLoggerConfig(env: Pick<Env, 'LOG_LEVEL' | 'NODE_ENV'>): FastifyServerOptions['logger'] {
+export function createLoggerConfig(
+  env: Pick<Env, 'LOG_LEVEL' | 'NODE_ENV'>,
+): FastifyServerOptions['logger'] {
   if (env.NODE_ENV === 'test') {
     return false;
   }
@@ -33,8 +35,8 @@ export function createLoggerConfig(env: Pick<Env, 'LOG_LEVEL' | 'NODE_ENV'>): Fa
         '*.refreshToken',
         '*.password',
         '*.secret',
-        '*.JWT_SECRET',
-        '*.DB_PASSWORD',
+        '*.SUPABASE_JWT_SECRET',
+        '*.SUPABASE_ANON_KEY',
       ],
       censor: '[REDACTED]',
     },

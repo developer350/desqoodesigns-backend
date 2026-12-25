@@ -5,28 +5,26 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import type { JWTVerifyGetKey } from 'jose';
 import { createAuthPreHandler } from './middleware/auth.middleware.js';
 import { registerErrorHandler } from './middleware/error-handler.js';
-import { registerAuthRoutes } from './routes/auth.routes.js';
+import { type AuthClientLike, registerAuthRoutes } from './routes/auth.routes.js';
 import { registerCadRoutes } from './routes/cad.routes.js';
 import { registerHealthRoutes } from './routes/health.routes.js';
 import { registerProfileRoutes } from './routes/profile.routes.js';
 import { registerProjectRoutes } from './routes/projects.routes.js';
-import { registerStorageRoutes } from './routes/storage.routes.js';
 import { registerVersionRoutes } from './routes/versions.routes.js';
 import {
   type CadProcessingProvider,
   NoopCadProcessingProvider,
 } from './services/cad-processor.service.js';
-import { createMysqlService, type MysqlService } from './services/db.service.js';
 import { createProjectsService, type ProjectsService } from './services/projects.service.js';
-import { createStorageService, type StorageService } from './services/storage.service.js';
+import { createSupabaseService, type SupabaseService } from './services/supabase.service.js';
 import { createVersionsService, type VersionsService } from './services/versions.service.js';
 import { type Env, getEnv } from './utils/env.js';
 import { createLoggerConfig } from './utils/logger.js';
 
 export interface BuildAppOptions {
   env?: Env;
-  mysqlService?: MysqlService;
-  storageService?: StorageService;
+  supabaseService?: SupabaseService;
+  authClient?: AuthClientLike;
   projectsService?: ProjectsService;
   versionsService?: VersionsService;
   cadProcessor?: CadProcessingProvider;
@@ -54,7 +52,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   const allowedOrigins = env.CORS_ORIGIN.split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
   await app.register(cors, {
@@ -69,22 +67,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     timeWindow: env.RATE_LIMIT_WINDOW_MS,
   });
 
-  const mysqlService = options.mysqlService ?? createMysqlService(env);
-  const storageService = options.storageService ?? createStorageService(env);
-  const projectsService =
-    options.projectsService ?? createProjectsService(mysqlService, storageService);
-  const versionsService =
-    options.versionsService ?? createVersionsService(mysqlService, storageService);
+  const supabaseService = options.supabaseService ?? createSupabaseService(env);
+  const projectsService = options.projectsService ?? createProjectsService(supabaseService);
+  const versionsService = options.versionsService ?? createVersionsService(supabaseService);
   const cadProcessor = options.cadProcessor ?? new NoopCadProcessingProvider();
 
-  const authenticate = createAuthPreHandler(env, options.customKeyResolver);
+  const authenticate = createAuthPreHandler(env, supabaseService, options.customKeyResolver);
 
-  registerHealthRoutes(app, mysqlService);
-  registerAuthRoutes(app, authenticate, mysqlService, env);
-  registerProfileRoutes(app, authenticate, mysqlService);
+  registerHealthRoutes(app, supabaseService);
+  registerAuthRoutes(app, authenticate, env, supabaseService, options.authClient);
+  registerProfileRoutes(app, authenticate);
   registerProjectRoutes(app, authenticate, projectsService);
   registerVersionRoutes(app, authenticate, versionsService);
-  registerStorageRoutes(app, storageService, env);
   registerCadRoutes(app, authenticate, cadProcessor);
 
   return app;

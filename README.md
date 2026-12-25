@@ -1,122 +1,76 @@
 # Desqoo CAD Studio Lite — Backend API
 
-Node.js + TypeScript + Fastify REST API for **Desqoo CAD Studio Lite**, backed by **MySQL** (`mysql2/promise`), **HS256 JWT authentication** (`jose` + `crypto.scrypt`), and **HMAC-SHA256 signed local file storage**.
+Fastify + TypeScript REST API backed by **Supabase** (PostgreSQL with Row Level Security, Supabase Auth JWKS verification, and Supabase Storage signed URLs) with **Vercel Serverless** deployment support.
 
----
+## Architecture
 
-## Tech Stack
-
-- **Runtime**: Node.js 20+ (ESM, strict TypeScript)
-- **Framework**: Fastify (`@fastify/cors`, `@fastify/helmet`, `@fastify/rate-limit`)
-- **Database**: MySQL 8+ (`mysql2/promise`)
-- **Auth & Security**: `jose` (HS256 JWT), `crypto.scrypt` password hashing, `zod` strict validation, Pino log redaction
-
----
-
-## Directory Structure
-
-```text
-backend/
-├── migrations/
-│   └── 001_init_mysql.sql      # MySQL schema (users, projects, project_versions)
-├── src/
-│   ├── app.ts                  # Fastify app factory
-│   ├── server.ts               # Server entrypoint & MySQL schema initialization
-│   ├── middleware/             # JWT auth middleware & error handler
-│   ├── routes/                 # health, auth, profile, projects, versions, storage, cad
-│   ├── schemas/                # Zod request/response schemas
-│   ├── services/               # db.service, storage.service, projects.service, versions.service
-│   ├── types/                  # Database row & Fastify request types
-│   └── utils/                  # env, errors, logger, step-validator
-├── tests/                      # Vitest unit & app.inject() integration tests
-├── dist/                       # Pre-built production JS output
-└── .env.example                # Environment variable template
-```
-
----
+- **Authentication**: Verifies Supabase JWTs via `jose` (`createRemoteJWKSet` using `ES256`/`RS256`, with an optional `hs256` dev-only fallback) and attaches a user-scoped `SupabaseClient<Database>` (`Authorization: Bearer <token>`) to `request.supabase`. Never uses a Supabase service role key.
+- **Database**: Uses Supabase PostgreSQL tables (`profiles`, `projects`, `project_versions`) and the atomic `allocate_project_version` RPC defined in `../supabase/migrations/20260101000001_init_schema.sql`.
+- **Storage**: Uses private Supabase Storage bucket (`cad-files` by default) with signed upload/download URLs and streaming byte-range verification (`ISO-10303-21;` magic header + authoritative `content-range` / `content-length` size check).
+- **CAD Processing**: Client Web Worker performs B-Rep validation and scaling; `/api/v1/cad/validate` delegates to `CadProcessingProvider` (`NoopCadProcessingProvider` returns `501 SERVER_CAD_UNAVAILABLE` by default).
 
 ## Environment Variables
 
-Copy `.env.example` to `.env`:
+Copy `.env.example` to `.env` and configure:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `NODE_ENV` | `development` | `development`, `test`, or `production` |
+| `PORT` | `3001` | HTTP listen port for local server |
+| `HOST` | `0.0.0.0` | HTTP listen host for local server |
+| `CORS_ORIGIN` | `http://localhost:5173` | Comma-separated allowed origins (`*` rejected in `production`) |
+| `TRUST_PROXY` | `false` | `false`, `true`, or positive integer hop count |
+| `SUPABASE_URL` | — | Supabase project URL (`https://<ref>.supabase.co`) |
+| `SUPABASE_ANON_KEY` | — | Supabase anonymous/public key |
+| `SUPABASE_STORAGE_BUCKET` | `cad-files` | Private Supabase Storage bucket for STEP files |
+| `JWT_VERIFY_MODE` | `jwks` | `jwks` (`ES256`/`RS256`) or `hs256` (`hs256` rejected in `production`) |
+| `SUPABASE_JWKS_URL` | `${SUPABASE_URL}/auth/v1/.well-known/jwks.json` | Optional override for JWKS endpoint |
+| `SUPABASE_JWT_ISSUER` | `${SUPABASE_URL}/auth/v1` | Optional override for JWT `iss` claim |
+| `SUPABASE_JWT_AUDIENCE` | `authenticated` | Expected JWT `aud` claim |
+| `SUPABASE_JWT_SECRET` | — | Required (`>= 32` chars) only when `JWT_VERIFY_MODE=hs256` |
+| `MAX_CAD_FILE_BYTES` | `52428800` | Max STEP file size in bytes (50 MiB) |
+| `SIGNED_URL_TTL_SECONDS` | `300` | Signed URL TTL in seconds |
+| `LOG_LEVEL` | `info` | Pino log level |
+| `RATE_LIMIT_MAX` | `100` | Max requests per window |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | Rate-limit window in milliseconds |
+
+## Local Development
 
 ```bash
-cp .env.example .env
+npm install
+npm run typecheck
+npm run test
+npm run dev
 ```
 
-```env
-NODE_ENV=development
-PORT=3001
-HOST=0.0.0.0
-CORS_ORIGIN=http://localhost:5173
-TRUST_PROXY=false
-
-DB_CONNECTION=mysql
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_DATABASE=desqoo_cad_studio_lite
-DB_USERNAME=root
-DB_PASSWORD=
-
-JWT_SECRET=dev-local-jwt-secret-change-in-production-32chars
-JWT_EXPIRES_IN=7d
-STORAGE_DIR=./storage/cad-files
-MAX_CAD_FILE_BYTES=52428800
-SIGNED_URL_TTL_SECONDS=300
-
-LOG_LEVEL=info
-RATE_LIMIT_MAX=100
-RATE_LIMIT_WINDOW_MS=60000
-```
-
-> **Production Guards (`NODE_ENV=production`)**:
-> - `JWT_SECRET` must be at least 32 characters and not the development default.
-> - `DB_USERNAME` cannot be `root` and `DB_PASSWORD` cannot be empty.
-> - `CORS_ORIGIN` cannot be `*`.
-
----
-
-## Database Setup
-
-On startup, `server.ts` runs `ensureMysqlSchema()`, which automatically creates the `desqoo_cad_studio_lite` database and the `users`, `projects`, and `project_versions` tables if they do not exist.
-
-You can also apply the SQL migration manually:
+## Production Build
 
 ```bash
-mysql -h 127.0.0.1 -u root -p < migrations/001_init_mysql.sql
+npm run build
+npm start
 ```
 
----
+## Vercel Serverless Deployment
 
-## Scripts
+`vercel.json` rewrites all incoming paths to `api/index.js`, which lazily initializes the compiled Fastify app (`dist/app.js`) once per container and forwards Node `(req, res)` requests to `app.server`.
 
-```bash
-npm install          # Install dependencies
-npm run dev          # Start development server with tsx watch (http://localhost:3001)
-npm run typecheck    # Run tsc --noEmit
-npm test             # Run Vitest suite
-npm run build        # Compile TypeScript to dist/
-npm start            # Run pre-built production server (node dist/server.js)
-```
-
----
+1. Ensure `npm run build` runs during Vercel's build step so `dist/` is generated.
+2. Set `NODE_ENV=production`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `CORS_ORIGIN`, `JWT_VERIFY_MODE=jwks`, and `TRUST_PROXY=true` in Vercel Project Environment Variables.
 
 ## API Endpoints
 
-| Method | Path | Auth | Description |
-| --- | --- | --- | --- |
-| `GET` | `/health` | Public | Liveness check |
-| `GET` | `/health/ready` | Public | Readiness check (`SELECT 1` on MySQL) |
-| `POST` | `/api/v1/auth/signup` | Public | Register user & return JWT |
-| `POST` | `/api/v1/auth/signin` | Public | Sign in & return JWT |
-| `GET` | `/api/v1/auth/me` | JWT | Get authenticated user & profile |
-| `GET` / `PATCH` | `/api/v1/profile` | JWT | Read or update user profile |
-| `GET` / `POST` | `/api/v1/projects` | JWT | List projects or create project + signed upload URL |
-| `GET` / `PATCH` / `DELETE` | `/api/v1/projects/:projectId` | JWT | Read, update, or delete project & storage files |
-| `GET` | `/api/v1/projects/:projectId/original-download-url` | JWT | Mint signed download URL for original STEP |
-| `GET` | `/api/v1/projects/:projectId/versions` | JWT | List project versions |
-| `POST` | `/api/v1/projects/:projectId/versions/allocate` | JWT | Allocate next version & signed upload URL |
-| `POST` | `/api/v1/projects/:projectId/versions/confirm` | JWT | Verify STEP header, SHA-256, & commit version |
-| `GET` | `/api/v1/projects/:projectId/versions/:versionId/download-url` | JWT | Mint signed download URL for version STEP |
-| `PUT` | `/api/v1/storage/upload?token=...` | Signed Token | Upload `.step`/`.stp` file to `STORAGE_DIR` |
-| `GET` | `/api/v1/storage/download?token=...` | Signed Token | Download `.step`/`.stp` file (`attachment`) |
-| `POST` | `/api/v1/cad/validate` | JWT | Server-side CAD stub (`501 SERVER_CAD_UNAVAILABLE`) |
+- `GET /health` — Liveness probe
+- `GET /health/ready` — Readiness probe (checks Supabase Auth health)
+- `GET /api/v1/profile` — Fetch authenticated user's profile
+- `PATCH /api/v1/profile` — Update authenticated user's profile
+- `GET /api/v1/projects` — List user's projects (`limit`, `offset`)
+- `POST /api/v1/projects` — Create project & return signed upload URL
+- `GET /api/v1/projects/:projectId` — Get project details
+- `PATCH /api/v1/projects/:projectId` — Update project metadata/bbox
+- `DELETE /api/v1/projects/:projectId` — Storage-first delete of project & versions
+- `GET /api/v1/projects/:projectId/original-download-url` — Signed download URL for original STEP
+- `GET /api/v1/projects/:projectId/versions` — List project versions
+- `POST /api/v1/projects/:projectId/versions/allocate` — Atomically allocate next version & signed upload URL
+- `POST /api/v1/projects/:projectId/versions/confirm` — Verify STEP header/size and commit version
+- `GET /api/v1/projects/:projectId/versions/:versionId/download-url` — Signed download URL for version STEP
+- `POST /api/v1/cad/validate` — Server-side CAD validation hook (`501` when noop provider is active)

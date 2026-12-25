@@ -1,8 +1,7 @@
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createStorageService } from '../src/services/storage.service.js';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createSupabaseService } from '../src/services/supabase.service.js';
+import type { Database } from '../src/types/database.js';
 import {
   buildCadStoragePath,
   hasValidStepHeader,
@@ -11,10 +10,14 @@ import {
   sanitizeStepFilename,
 } from '../src/utils/step-validator.js';
 
-describe('step-validator & local storage service', () => {
+describe('step-validator & supabase storage verification', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   describe('hasValidStepHeader', () => {
     it('accepts a valid ISO-10303-21; header from string and Buffer', () => {
-      const valid = 'ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((\'test\'),\'2;1\');\nENDSEC;\n';
+      const valid = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('test'),'2;1');\nENDSEC;\n";
       expect(hasValidStepHeader(valid)).toBe(true);
       expect(hasValidStepHeader(Buffer.from(valid, 'utf-8'))).toBe(true);
     });
@@ -66,42 +69,93 @@ describe('step-validator & local storage service', () => {
     });
   });
 
-  describe('createStorageService', () => {
-    let tempDir: string;
-
-    beforeEach(async () => {
-      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'desqoo-storage-test-'));
-    });
-
-    afterEach(async () => {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    });
-
-    it('writes, verifies STEP header/size, signs tokens, and prevents path traversal', async () => {
-      const storage = createStorageService({
-        JWT_SECRET: 'test-super-secret-jwt-key-32-chars-min',
-        STORAGE_DIR: tempDir,
-        MAX_CAD_FILE_BYTES: 1024 * 1024,
+  describe('supabaseService.verifyStepObjectHeader', () => {
+    it('streams at most 512 bytes and parses authoritative size from content-range (206)', async () => {
+      const supabaseService = createSupabaseService({
+        SUPABASE_URL: 'https://example.supabase.co',
+        SUPABASE_ANON_KEY: 'test-anon-key',
+        SUPABASE_STORAGE_BUCKET: 'cad-files',
         SIGNED_URL_TTL_SECONDS: 300,
       });
 
-      const relPath =
-        '11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/original/part.step';
+      const mockClient = {
+        storage: {
+          from: () => ({
+            createSignedUrl: vi.fn(async () => ({
+              data: { signedUrl: 'https://example.supabase.co/storage/v1/object/sign/cad-files/test.step?token=abc' },
+              error: null,
+            })),
+          }),
+        },
+      } as unknown as SupabaseClient<Database>;
 
-      const upload = await storage.createSignedUploadUrl(relPath);
-      expect(upload.signedUrl).toContain('/api/v1/storage/upload?token=');
-      const verifiedUpload = storage.verifySignedToken(upload.token, 'upload');
-      expect(verifiedUpload.storagePath).toBe(relPath);
+      const stepHeader = new TextEncoder().encode('ISO-10303-21;\nHEADER;\nENDSEC;\n');
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(stepHeader);
+          controller.close();
+        },
+      });
 
-      const content = Buffer.from('ISO-10303-21;\nHEADER;\nENDSEC;\n', 'utf-8');
-      await storage.writeUploadedFile(relPath, content);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(stream, {
+            status: 206,
+            headers: {
+              'content-range': 'bytes 0-511/4096',
+            },
+          }),
+        ),
+      );
 
-      const check = await storage.verifyStepObjectHeader(relPath);
-      expect(check.validHeader).toBe(true);
-      expect(check.sizeBytes).toBe(content.byteLength);
+      const result = await supabaseService.verifyStepObjectHeader(
+        mockClient,
+        '11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/versions/v1_part.step',
+      );
 
-      await expect(storage.writeUploadedFile('../escape.step', content)).rejects.toThrow();
-      await expect(storage.createSignedUploadUrl('/abs/path.step')).rejects.toThrow();
+      expect(result.validHeader).toBe(true);
+      expect(result.sizeBytes).toBe(4096);
+    });
+
+    it('falls back to content-length on 200 response and rejects invalid headers', async () => {
+      const supabaseService = createSupabaseService({
+        SUPABASE_URL: 'https://example.supabase.co',
+        SUPABASE_ANON_KEY: 'test-anon-key',
+        SUPABASE_STORAGE_BUCKET: 'cad-files',
+        SIGNED_URL_TTL_SECONDS: 300,
+      });
+
+      const mockClient = {
+        storage: {
+          from: () => ({
+            createSignedUrl: vi.fn(async () => ({
+              data: { signedUrl: 'https://example.supabase.co/storage/v1/object/sign/cad-files/bad.step?token=abc' },
+              error: null,
+            })),
+          }),
+        },
+      } as unknown as SupabaseClient<Database>;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response('solid not_a_step_file', {
+            status: 200,
+            headers: {
+              'content-length': '21',
+            },
+          }),
+        ),
+      );
+
+      const result = await supabaseService.verifyStepObjectHeader(
+        mockClient,
+        '11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222/versions/v1_bad.step',
+      );
+
+      expect(result.validHeader).toBe(false);
+      expect(result.sizeBytes).toBe(21);
     });
   });
 });

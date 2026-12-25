@@ -1,95 +1,69 @@
-import { SignJWT } from 'jose';
-import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import { beforeEach, describe, expect, it } from 'vitest';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
-import { JWT_AUDIENCE, JWT_ISSUER } from '../src/middleware/auth.middleware.js';
-import type { MysqlService } from '../src/services/db.service.js';
-import type { UserRow } from '../src/types/database.js';
+import type { AuthClientLike } from '../src/routes/auth.routes.js';
+import type { SupabaseService } from '../src/services/supabase.service.js';
+import type { Database, ProfileRow } from '../src/types/database.js';
 import { loadEnv } from '../src/utils/env.js';
 
 const TEST_USER_ID = '11111111-1111-4111-8111-111111111111';
 const TEST_SECRET = 'test-super-secret-jwt-key-32-chars-min';
+const TEST_SUPABASE_URL = 'https://example.supabase.co';
+const TEST_ISSUER = `${TEST_SUPABASE_URL}/auth/v1`;
+const TEST_AUDIENCE = 'authenticated';
 
-function createTestEnv() {
+function createTestEnv(mode: 'jwks' | 'hs256' = 'hs256') {
   return loadEnv({
     NODE_ENV: 'test',
-    JWT_SECRET: TEST_SECRET,
-    JWT_EXPIRES_IN: '1h',
-    STORAGE_DIR: './storage/test-cad-files',
+    SUPABASE_URL: TEST_SUPABASE_URL,
+    SUPABASE_ANON_KEY: 'test-anon-key',
+    JWT_VERIFY_MODE: mode,
+    SUPABASE_JWT_AUDIENCE: TEST_AUDIENCE,
+    ...(mode === 'hs256' ? { SUPABASE_JWT_SECRET: TEST_SECRET } : {}),
   });
 }
 
-function createMockMysqlService(usersStore: UserRow[]): MysqlService {
+function createMockSupabaseService(profile: ProfileRow): SupabaseService {
+  const mockClient = {
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({ data: profile, error: null }),
+        }),
+      }),
+    }),
+  } as unknown as SupabaseClient<Database>;
+
   return {
-    query: async <T extends RowDataPacket[]>(sql: string, params: unknown[] = []): Promise<T> => {
-      if (sql.includes('SELECT id FROM users WHERE email = ?')) {
-        const email = params[0] as string;
-        const found = usersStore.filter((u) => u.email === email).map((u) => ({ id: u.id }));
-        return found as unknown as T;
-      }
-      if (sql.includes('FROM users WHERE email = ?')) {
-        const email = params[0] as string;
-        return usersStore.filter((u) => u.email === email) as unknown as T;
-      }
-      if (sql.includes('FROM users WHERE id = ?')) {
-        const id = params[0] as string;
-        return usersStore.filter((u) => u.id === id) as unknown as T;
-      }
-      return [] as unknown as T;
-    },
-    execute: async (sql: string, params: unknown[] = []): Promise<ResultSetHeader> => {
-      if (sql.includes('INSERT INTO users')) {
-        const [id, email, password_hash, full_name] = params as [
-          string,
-          string,
-          string,
-          string | null,
-        ];
-        usersStore.push({
-          id,
-          email,
-          password_hash,
-          full_name,
-          avatar_url: null,
-          preferred_unit: 'mm',
-          created_at: '2026-01-01T00:00:00.000Z',
-          updated_at: '2026-01-01T00:00:00.000Z',
-        });
-        return { affectedRows: 1 } as ResultSetHeader;
-      }
-      return { affectedRows: 0 } as ResultSetHeader;
-    },
-    withTransaction: async <T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> => {
-      return fn({} as PoolConnection);
-    },
-    ping: async () => undefined,
-    ensureMysqlSchema: async () => undefined,
-    close: async () => undefined,
+    createUserClient: vi.fn(() => mockClient),
+    checkHealth: vi.fn(async () => undefined),
+    createSignedUploadUrl: vi.fn(),
+    createSignedDownloadUrl: vi.fn(),
+    verifyStepObjectHeader: vi.fn(),
+    removeStorageObjects: vi.fn(),
   };
 }
 
-describe('auth middleware & auth routes', () => {
-  let usersStore: UserRow[];
+describe('auth middleware (JWKS & HS256)', () => {
+  let profile: ProfileRow;
 
   beforeEach(() => {
-    usersStore = [
-      {
-        id: TEST_USER_ID,
-        email: 'cad@example.com',
-        password_hash: 'unused',
-        full_name: 'CAD User',
-        avatar_url: null,
-        preferred_unit: 'mm',
-        created_at: '2026-01-01T00:00:00.000Z',
-        updated_at: '2026-01-01T00:00:00.000Z',
-      },
-    ];
+    profile = {
+      id: TEST_USER_ID,
+      email: 'cad@example.com',
+      full_name: 'CAD User',
+      avatar_url: null,
+      preferred_unit: 'mm',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
   });
 
   it('returns 401 when Authorization header is missing or malformed', async () => {
     const app = await buildApp({
-      env: createTestEnv(),
-      mysqlService: createMockMysqlService(usersStore),
+      env: createTestEnv('hs256'),
+      supabaseService: createMockSupabaseService(profile),
     });
 
     const missingRes = await app.inject({ method: 'GET', url: '/api/v1/profile' });
@@ -105,18 +79,68 @@ describe('auth middleware & auth routes', () => {
     await app.close();
   });
 
-  it('returns 401 for an invalid or wrong-issuer HS256 JWT and 200 for a valid one', async () => {
-    const env = createTestEnv();
+  it('verifies ES256 tokens via JWKS resolver and rejects wrong issuer', async () => {
+    const { publicKey, privateKey } = await generateKeyPair('ES256');
+    const jwk = await exportJWK(publicKey);
+    jwk.kid = 'test-es256-key';
+    jwk.alg = 'ES256';
+    jwk.use = 'sig';
+
+    const localJwks = createLocalJWKSet({ keys: [jwk] });
+    const supabaseService = createMockSupabaseService(profile);
+
     const app = await buildApp({
-      env,
-      mysqlService: createMockMysqlService(usersStore),
+      env: createTestEnv('jwks'),
+      supabaseService,
+      customKeyResolver: localJwks,
+    });
+
+    const validJwt = await new SignJWT({ email: 'cad@example.com', role: 'authenticated' })
+      .setProtectedHeader({ alg: 'ES256', kid: 'test-es256-key' })
+      .setSubject(TEST_USER_ID)
+      .setIssuer(TEST_ISSUER)
+      .setAudience(TEST_AUDIENCE)
+      .setExpirationTime('1h')
+      .sign(privateKey);
+
+    const okRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/profile',
+      headers: { authorization: `Bearer ${validJwt}` },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json().profile.id).toBe(TEST_USER_ID);
+    expect(supabaseService.createUserClient).toHaveBeenCalledWith(validJwt);
+
+    const badIssuerJwt = await new SignJWT({ email: 'cad@example.com', role: 'authenticated' })
+      .setProtectedHeader({ alg: 'ES256', kid: 'test-es256-key' })
+      .setSubject(TEST_USER_ID)
+      .setIssuer('https://wrong-issuer.example.com/auth/v1')
+      .setAudience(TEST_AUDIENCE)
+      .setExpirationTime('1h')
+      .sign(privateKey);
+
+    const badRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/profile',
+      headers: { authorization: `Bearer ${badIssuerJwt}` },
+    });
+    expect(badRes.statusCode).toBe(401);
+
+    await app.close();
+  });
+
+  it('verifies HS256 dev tokens and rejects wrong issuer', async () => {
+    const app = await buildApp({
+      env: createTestEnv('hs256'),
+      supabaseService: createMockSupabaseService(profile),
     });
 
     const badJwt = await new SignJWT({ email: 'cad@example.com', role: 'authenticated' })
       .setProtectedHeader({ alg: 'HS256' })
       .setSubject(TEST_USER_ID)
       .setIssuer('https://wrong-issuer.example.com')
-      .setAudience(JWT_AUDIENCE)
+      .setAudience(TEST_AUDIENCE)
       .setExpirationTime('1h')
       .sign(new TextEncoder().encode(TEST_SECRET));
 
@@ -130,8 +154,8 @@ describe('auth middleware & auth routes', () => {
     const validJwt = await new SignJWT({ email: 'cad@example.com', role: 'authenticated' })
       .setProtectedHeader({ alg: 'HS256' })
       .setSubject(TEST_USER_ID)
-      .setIssuer(JWT_ISSUER)
-      .setAudience(JWT_AUDIENCE)
+      .setIssuer(TEST_ISSUER)
+      .setAudience(TEST_AUDIENCE)
       .setExpirationTime('1h')
       .sign(new TextEncoder().encode(TEST_SECRET));
 
@@ -147,17 +171,16 @@ describe('auth middleware & auth routes', () => {
   });
 
   it('rejects tokens with non-UUID sub or non-authenticated role', async () => {
-    const env = createTestEnv();
     const app = await buildApp({
-      env,
-      mysqlService: createMockMysqlService(usersStore),
+      env: createTestEnv('hs256'),
+      supabaseService: createMockSupabaseService(profile),
     });
 
     const nonUuidSubToken = await new SignJWT({ email: 'cad@example.com', role: 'authenticated' })
       .setProtectedHeader({ alg: 'HS256' })
       .setSubject('not-a-uuid')
-      .setIssuer(JWT_ISSUER)
-      .setAudience(JWT_AUDIENCE)
+      .setIssuer(TEST_ISSUER)
+      .setAudience(TEST_AUDIENCE)
       .setExpirationTime('1h')
       .sign(new TextEncoder().encode(TEST_SECRET));
 
@@ -171,8 +194,8 @@ describe('auth middleware & auth routes', () => {
     const anonRoleToken = await new SignJWT({ email: 'cad@example.com', role: 'anon' })
       .setProtectedHeader({ alg: 'HS256' })
       .setSubject(TEST_USER_ID)
-      .setIssuer(JWT_ISSUER)
-      .setAudience(JWT_AUDIENCE)
+      .setIssuer(TEST_ISSUER)
+      .setAudience(TEST_AUDIENCE)
       .setExpirationTime('1h')
       .sign(new TextEncoder().encode(TEST_SECRET));
 
@@ -185,114 +208,242 @@ describe('auth middleware & auth routes', () => {
 
     await app.close();
   });
+});
 
-  it('supports signup, duplicate email rejection, signin, invalid credentials, and /auth/me', async () => {
-    const env = createTestEnv();
+describe('auth proxy routes (/api/v1/auth/*)', () => {
+  let profile: ProfileRow;
+
+  beforeEach(() => {
+    profile = {
+      id: TEST_USER_ID,
+      email: 'cad@example.com',
+      full_name: 'CAD User',
+      avatar_url: null,
+      preferred_unit: 'mm',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    };
+  });
+
+  it('POST /api/v1/auth/signup returns 201 with session & profile, or needsConfirmation when session is null', async () => {
+    const signUpMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: {
+          user: { id: TEST_USER_ID, email: 'cad@example.com' },
+          session: { access_token: 'access-token-123' },
+        },
+        error: null,
+      })
+      .mockResolvedValueOnce({
+        data: {
+          user: { id: TEST_USER_ID, email: 'pending@example.com' },
+          session: null,
+        },
+        error: null,
+      });
+
+    const authClient: AuthClientLike = {
+      auth: {
+        signUp: signUpMock,
+        signInWithPassword: vi.fn(),
+      },
+    };
+
+    const supabaseService = createMockSupabaseService(profile);
     const app = await buildApp({
-      env,
-      mysqlService: createMockMysqlService(usersStore),
+      env: createTestEnv('hs256'),
+      supabaseService,
+      authClient,
     });
 
-    // 1. Signup new user
-    const signupRes = await app.inject({
+    const resWithSession = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/signup',
       payload: {
-        email: 'NewUser@Desqoo.dev',
-        password: 'strong-password-123',
-        fullName: 'New Engineer',
+        email: 'cad@example.com',
+        password: 'password123',
+        fullName: 'CAD User',
       },
     });
-    expect(signupRes.statusCode).toBe(201);
-    const signupBody = signupRes.json();
-    expect(signupBody.accessToken).toBeTypeOf('string');
-    expect(signupBody.user.email).toBe('newuser@desqoo.dev');
-    expect(signupBody.profile.full_name).toBe('New Engineer');
 
-    // 2. Duplicate email -> 409 EMAIL_EXISTS
+    expect(resWithSession.statusCode).toBe(201);
+    const body1 = resWithSession.json();
+    expect(body1.accessToken).toBe('access-token-123');
+    expect(body1.needsConfirmation).toBe(false);
+    expect(body1.user).toEqual({
+      id: TEST_USER_ID,
+      email: 'cad@example.com',
+      fullName: 'CAD User',
+    });
+    expect(body1.profile.id).toBe(TEST_USER_ID);
+    expect(supabaseService.createUserClient).toHaveBeenCalledWith('access-token-123');
+
+    const resPending = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/signup',
+      payload: {
+        email: 'pending@example.com',
+        password: 'password123',
+      },
+    });
+
+    expect(resPending.statusCode).toBe(201);
+    const body2 = resPending.json();
+    expect(body2.accessToken).toBeNull();
+    expect(body2.needsConfirmation).toBe(true);
+    expect(body2.user).toEqual({
+      id: TEST_USER_ID,
+      email: 'pending@example.com',
+      fullName: null,
+    });
+    expect(body2.profile.preferred_unit).toBe('mm');
+
+    await app.close();
+  });
+
+  it('POST /api/v1/auth/signup maps duplicate email to 409 EMAIL_EXISTS and rejects invalid payloads', async () => {
+    const authClient: AuthClientLike = {
+      auth: {
+        signUp: vi.fn().mockResolvedValue({
+          data: { user: null, session: null },
+          error: { message: 'User already registered', status: 422, code: 'user_already_exists' },
+        }),
+        signInWithPassword: vi.fn(),
+      },
+    };
+
+    const app = await buildApp({
+      env: createTestEnv('hs256'),
+      supabaseService: createMockSupabaseService(profile),
+      authClient,
+    });
+
     const dupRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/signup',
       payload: {
-        email: 'newuser@desqoo.dev',
-        password: 'strong-password-123',
+        email: 'cad@example.com',
+        password: 'password123',
       },
     });
     expect(dupRes.statusCode).toBe(409);
     expect(dupRes.json().error.code).toBe('EMAIL_EXISTS');
 
-    // 3. Signin with wrong password -> 401 INVALID_CREDENTIALS
-    const badSigninRes = await app.inject({
+    const invalidRes = await app.inject({
       method: 'POST',
-      url: '/api/v1/auth/signin',
+      url: '/api/v1/auth/signup',
       payload: {
-        email: 'newuser@desqoo.dev',
-        password: 'wrong-password',
+        email: 'not-an-email',
+        password: 'short',
+        extraField: 'nope',
       },
     });
-    expect(badSigninRes.statusCode).toBe(401);
-    expect(badSigninRes.json().error.code).toBe('INVALID_CREDENTIALS');
-
-    // 4. Signin with valid password -> 200
-    const signinRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/signin',
-      payload: {
-        email: 'newuser@desqoo.dev',
-        password: 'strong-password-123',
-      },
-    });
-    expect(signinRes.statusCode).toBe(200);
-    const { accessToken } = signinRes.json();
-    expect(accessToken).toBeTypeOf('string');
-
-    // 5. GET /api/v1/auth/me with accessToken
-    const meRes = await app.inject({
-      method: 'GET',
-      url: '/api/v1/auth/me',
-      headers: { authorization: `Bearer ${accessToken}` },
-    });
-    expect(meRes.statusCode).toBe(200);
-    expect(meRes.json().user.email).toBe('newuser@desqoo.dev');
-    expect(meRes.json().profile.preferred_unit).toBe('mm');
-
-    // 6. Signin with unknown email -> 401 INVALID_CREDENTIALS (runs dummy scrypt)
-    const unknownRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/signin',
-      payload: {
-        email: 'nobody@desqoo.dev',
-        password: 'strong-password-123',
-      },
-    });
-    expect(unknownRes.statusCode).toBe(401);
-    expect(unknownRes.json().error.code).toBe('INVALID_CREDENTIALS');
+    expect(invalidRes.statusCode).toBe(400);
+    expect(invalidRes.json().error.code).toBe('VALIDATION_ERROR');
 
     await app.close();
   });
 
-  it('enforces per-route rate limit (max 15/min) on /api/v1/auth/signin', async () => {
+  it('POST /api/v1/auth/signin returns 200 with token & profile, and 401 on invalid credentials', async () => {
+    const signInMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: {
+          user: { id: TEST_USER_ID, email: 'cad@example.com' },
+          session: { access_token: 'signin-token-456' },
+        },
+        error: null,
+      })
+      .mockResolvedValueOnce({
+        data: { user: null, session: null },
+        error: { message: 'Invalid login credentials', status: 400 },
+      });
+
+    const authClient: AuthClientLike = {
+      auth: {
+        signUp: vi.fn(),
+        signInWithPassword: signInMock,
+      },
+    };
+
+    const supabaseService = createMockSupabaseService(profile);
     const app = await buildApp({
-      env: createTestEnv(),
-      mysqlService: createMockMysqlService(usersStore),
+      env: createTestEnv('hs256'),
+      supabaseService,
+      authClient,
     });
 
-    for (let i = 0; i < 15; i += 1) {
-      const res = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/signin',
-        payload: { email: 'nobody@desqoo.dev', password: 'wrong' },
-      });
-      expect(res.statusCode).toBe(401);
-    }
-
-    const rateLimitedRes = await app.inject({
+    const okRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/signin',
-      payload: { email: 'nobody@desqoo.dev', password: 'wrong' },
+      payload: {
+        email: 'cad@example.com',
+        password: 'password123',
+      },
     });
-    expect(rateLimitedRes.statusCode).toBe(429);
-    expect(rateLimitedRes.json().error.code).toBe('RATE_LIMITED');
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json()).toEqual({
+      accessToken: 'signin-token-456',
+      user: {
+        id: TEST_USER_ID,
+        email: 'cad@example.com',
+        fullName: 'CAD User',
+      },
+      profile,
+    });
+    expect(supabaseService.createUserClient).toHaveBeenCalledWith('signin-token-456');
+
+    const failRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/signin',
+      payload: {
+        email: 'cad@example.com',
+        password: 'wrong-password',
+      },
+    });
+    expect(failRes.statusCode).toBe(401);
+    expect(failRes.json().error.code).toBe('UNAUTHORIZED');
+    expect(failRes.json().error.message).toBe('Invalid email or password');
+
+    await app.close();
+  });
+
+  it('GET /api/v1/auth/me requires authentication and returns current user & profile', async () => {
+    const app = await buildApp({
+      env: createTestEnv('hs256'),
+      supabaseService: createMockSupabaseService(profile),
+    });
+
+    const unauthRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+    });
+    expect(unauthRes.statusCode).toBe(401);
+    expect(unauthRes.json().error.code).toBe('UNAUTHORIZED');
+
+    const validJwt = await new SignJWT({ email: 'cad@example.com', role: 'authenticated' })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject(TEST_USER_ID)
+      .setIssuer(TEST_ISSUER)
+      .setAudience(TEST_AUDIENCE)
+      .setExpirationTime('1h')
+      .sign(new TextEncoder().encode(TEST_SECRET));
+
+    const meRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${validJwt}` },
+    });
+    expect(meRes.statusCode).toBe(200);
+    expect(meRes.json()).toEqual({
+      user: {
+        id: TEST_USER_ID,
+        email: 'cad@example.com',
+        fullName: 'CAD User',
+      },
+      profile,
+    });
 
     await app.close();
   });

@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { RowDataPacket } from 'mysql2/promise';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import type { PaginationInput } from '../schemas/common.schema.js';
 import type { CreateProjectInput, UpdateProjectInput } from '../schemas/project.schema.js';
-import type { ProjectRow } from '../types/database.js';
+import type { Database, ProjectRow } from '../types/database.js';
 import { AppError, notFoundError } from '../utils/errors.js';
 import { buildCadStoragePath, sanitizeStepFilename } from '../utils/step-validator.js';
-import { toIsoTimestamp, type MysqlService } from './db.service.js';
-import type { SignedUploadResult, StorageService } from './storage.service.js';
+import type { SignedUploadResult, SupabaseService } from './supabase.service.js';
 
 export interface CreateProjectResult {
   project: ProjectRow;
@@ -24,73 +23,63 @@ export interface DownloadUrlResult {
   filename: string;
 }
 
-function mapProjectRow(row: ProjectRow): ProjectRow {
-  return {
-    ...row,
-    original_size_bytes: Number(row.original_size_bytes),
-    original_bbox_x_mm: row.original_bbox_x_mm !== null ? Number(row.original_bbox_x_mm) : null,
-    original_bbox_y_mm: row.original_bbox_y_mm !== null ? Number(row.original_bbox_y_mm) : null,
-    original_bbox_z_mm: row.original_bbox_z_mm !== null ? Number(row.original_bbox_z_mm) : null,
-    version_count: Number(row.version_count),
-    created_at: toIsoTimestamp(row.created_at),
-    updated_at: toIsoTimestamp(row.updated_at),
-  };
-}
-
 export function createProjectsService(
-  mysqlService: MysqlService,
-  storageService: StorageService,
+  supabaseService: Pick<
+    SupabaseService,
+    'createSignedUploadUrl' | 'createSignedDownloadUrl' | 'removeStorageObjects'
+  >,
 ) {
   return {
     async listProjects(
+      client: SupabaseClient<Database>,
       userId: string,
       pagination: PaginationInput,
     ): Promise<ProjectListResult> {
-      try {
-        const countRows = await mysqlService.query<(RowDataPacket & { total: number })[]>(
-          'SELECT COUNT(*) AS total FROM projects WHERE owner_id = ?',
-          [userId],
-        );
-        const total = Number(countRows[0]?.total ?? 0);
+      const from = pagination.offset;
+      const to = pagination.offset + pagination.limit - 1;
 
-        const rows = await mysqlService.query<(RowDataPacket & ProjectRow)[]>(
-          `SELECT * FROM projects
-           WHERE owner_id = ?
-           ORDER BY updated_at DESC
-           LIMIT ? OFFSET ?`,
-          [userId, Number(pagination.limit), Number(pagination.offset)],
-        );
+      const { data, count, error } = await client
+        .from('projects')
+        .select('*', { count: 'exact' })
+        .eq('owner_id', userId)
+        .order('updated_at', { ascending: false })
+        .range(from, to);
 
-        return {
-          items: rows.map(mapProjectRow),
-          total,
-        };
-      } catch (error) {
-        if (error instanceof AppError) throw error;
+      if (error) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to list projects');
       }
+
+      return {
+        items: data ?? [],
+        total: count ?? 0,
+      };
     },
 
-    async getProjectById(userId: string, projectId: string): Promise<ProjectRow> {
-      let rows: (RowDataPacket & ProjectRow)[];
-      try {
-        rows = await mysqlService.query<(RowDataPacket & ProjectRow)[]>(
-          'SELECT * FROM projects WHERE id = ? AND owner_id = ? LIMIT 1',
-          [projectId, userId],
-        );
-      } catch {
+    async getProjectById(
+      client: SupabaseClient<Database>,
+      userId: string,
+      projectId: string,
+    ): Promise<ProjectRow> {
+      const { data, error } = await client
+        .from('projects')
+        .select('*')
+        .eq('id', projectId)
+        .eq('owner_id', userId)
+        .maybeSingle();
+
+      if (error) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to fetch project');
       }
 
-      const project = rows[0];
-      if (!project) {
+      if (!data) {
         throw notFoundError('Project not found');
       }
 
-      return mapProjectRow(project);
+      return data;
     },
 
     async createProject(
+      client: SupabaseClient<Database>,
       userId: string,
       input: CreateProjectInput,
     ): Promise<CreateProjectResult> {
@@ -98,128 +87,132 @@ export function createProjectsService(
       const safeFilename = sanitizeStepFilename(input.originalFilename);
       const storagePath = buildCadStoragePath(userId, projectId, 'original', safeFilename);
 
-      try {
-        await mysqlService.execute(
-          `INSERT INTO projects (
-            id, owner_id, name, description,
-            original_filename, original_storage_path, original_size_bytes,
-            original_bbox_x_mm, original_bbox_y_mm, original_bbox_z_mm
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            projectId,
-            userId,
-            input.name,
-            input.description ?? null,
-            safeFilename,
-            storagePath,
-            input.originalSizeBytes,
-            input.bbox?.xMm ?? null,
-            input.bbox?.yMm ?? null,
-            input.bbox?.zMm ?? null,
-          ],
-        );
-      } catch {
+      const { data, error } = await client
+        .from('projects')
+        .insert({
+          id: projectId,
+          owner_id: userId,
+          name: input.name,
+          description: input.description ?? null,
+          original_filename: safeFilename,
+          original_storage_path: storagePath,
+          original_size_bytes: input.originalSizeBytes,
+          original_bbox_x_mm: input.bbox?.xMm ?? null,
+          original_bbox_y_mm: input.bbox?.yMm ?? null,
+          original_bbox_z_mm: input.bbox?.zMm ?? null,
+        })
+        .select('*')
+        .single();
+
+      if (error || !data) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to create project');
       }
 
-      const project = await this.getProjectById(userId, projectId);
-      const upload = await storageService.createSignedUploadUrl(storagePath);
+      const upload = await supabaseService.createSignedUploadUrl(client, storagePath);
 
       return {
-        project,
+        project: data,
         upload,
       };
     },
 
     async updateProject(
+      client: SupabaseClient<Database>,
       userId: string,
       projectId: string,
       input: UpdateProjectInput,
     ): Promise<ProjectRow> {
-      const setClauses: string[] = [];
-      const params: unknown[] = [];
+      const updates: Database['public']['Tables']['projects']['Update'] = {};
 
       if (input.name !== undefined) {
-        setClauses.push('name = ?');
-        params.push(input.name);
+        updates.name = input.name;
       }
       if (input.description !== undefined) {
-        setClauses.push('description = ?');
-        params.push(input.description);
+        updates.description = input.description;
       }
       if (input.bbox !== undefined) {
-        setClauses.push('original_bbox_x_mm = ?, original_bbox_y_mm = ?, original_bbox_z_mm = ?');
-        params.push(input.bbox.xMm, input.bbox.yMm, input.bbox.zMm);
+        updates.original_bbox_x_mm = input.bbox.xMm;
+        updates.original_bbox_y_mm = input.bbox.yMm;
+        updates.original_bbox_z_mm = input.bbox.zMm;
       }
 
-      if (setClauses.length === 0) {
-        return this.getProjectById(userId, projectId);
+      if (Object.keys(updates).length === 0) {
+        return this.getProjectById(client, userId, projectId);
       }
 
-      params.push(projectId, userId);
+      const { data, error } = await client
+        .from('projects')
+        .update(updates)
+        .eq('id', projectId)
+        .eq('owner_id', userId)
+        .select('*')
+        .maybeSingle();
 
-      let affectedRows = 0;
-      try {
-        const result = await mysqlService.execute(
-          `UPDATE projects SET ${setClauses.join(', ')} WHERE id = ? AND owner_id = ?`,
-          params,
-        );
-        affectedRows = result.affectedRows;
-      } catch {
+      if (error) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to update project');
       }
 
-      if (affectedRows === 0) {
+      if (!data) {
         throw notFoundError('Project not found');
       }
 
-      return this.getProjectById(userId, projectId);
+      return data;
     },
 
-    async deleteProject(userId: string, projectId: string): Promise<void> {
-      const project = await this.getProjectById(userId, projectId);
+    async deleteProject(
+      client: SupabaseClient<Database>,
+      userId: string,
+      projectId: string,
+    ): Promise<void> {
+      const project = await this.getProjectById(client, userId, projectId);
 
-      let versions: (RowDataPacket & { storage_path: string })[];
-      try {
-        versions = await mysqlService.query<(RowDataPacket & { storage_path: string })[]>(
-          'SELECT storage_path FROM project_versions WHERE project_id = ? AND owner_id = ?',
-          [projectId, userId],
+      const { data: versions, error: versionsError } = await client
+        .from('project_versions')
+        .select('storage_path')
+        .eq('project_id', projectId)
+        .eq('owner_id', userId);
+
+      if (versionsError) {
+        throw new AppError(
+          'DATABASE_ERROR',
+          502,
+          'Failed to list project version files for deletion',
         );
-      } catch {
-        throw new AppError('DATABASE_ERROR', 502, 'Failed to list project version files for deletion');
       }
 
       const pathsToRemove = [
         project.original_storage_path,
-        ...versions.map((v) => v.storage_path),
+        ...(versions ?? []).map((v) => v.storage_path),
       ];
 
       // Storage-first deletion so orphaned CAD blobs are not left behind
-      await storageService.removeStorageObjects(pathsToRemove);
+      await supabaseService.removeStorageObjects(client, pathsToRemove);
 
-      try {
-        await mysqlService.execute(
-          'DELETE FROM projects WHERE id = ? AND owner_id = ?',
-          [projectId, userId],
-        );
-      } catch {
+      const { error: deleteError } = await client
+        .from('projects')
+        .delete()
+        .eq('id', projectId)
+        .eq('owner_id', userId);
+
+      if (deleteError) {
         throw new AppError('DATABASE_ERROR', 502, 'Failed to delete project record');
       }
     },
 
     async getOriginalDownloadUrl(
+      client: SupabaseClient<Database>,
       userId: string,
       projectId: string,
     ): Promise<DownloadUrlResult> {
-      const project = await this.getProjectById(userId, projectId);
-      const downloadUrl = await storageService.createSignedDownloadUrl(
+      const project = await this.getProjectById(client, userId, projectId);
+      const { signedUrl } = await supabaseService.createSignedDownloadUrl(
+        client,
         project.original_storage_path,
-        undefined,
         project.original_filename,
       );
 
       return {
-        downloadUrl,
+        downloadUrl: signedUrl,
         storagePath: project.original_storage_path,
         filename: project.original_filename,
       };

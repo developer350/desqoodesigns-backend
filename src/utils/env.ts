@@ -1,7 +1,15 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
-const DEV_DEFAULT_JWT_SECRET = 'dev-local-jwt-secret-change-in-production-32chars';
+const optionalNonEmptyString = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z.string().url().optional(),
+);
+
+const optionalSecretString = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z.string().optional(),
+);
 
 const envSchema = z
   .object({
@@ -29,26 +37,16 @@ const envSchema = z
         return z.NEVER;
       }),
 
-    DB_CONNECTION: z.enum(['mysql']).default('mysql'),
-    DB_HOST: z.string().min(1).default('127.0.0.1'),
-    DB_PORT: z.coerce.number().int().min(1).max(65535).default(3306),
-    DB_DATABASE: z
-      .string()
-      .min(1)
-      .regex(/^[A-Za-z0-9_]+$/, 'DB_DATABASE must contain only alphanumeric characters and underscores')
-      .default('desqoo_cad_studio_lite'),
-    DB_USERNAME: z.string().min(1).default('root'),
-    DB_PASSWORD: z.string().default(''),
+    SUPABASE_URL: z.string().url('SUPABASE_URL must be a valid URL'),
+    SUPABASE_ANON_KEY: z.string().min(1, 'SUPABASE_ANON_KEY is required'),
+    SUPABASE_STORAGE_BUCKET: z.string().min(1).default('cad-files'),
 
-    JWT_SECRET: z
-      .string()
-      .min(32, 'JWT_SECRET must be at least 32 characters')
-      .default(DEV_DEFAULT_JWT_SECRET),
-    JWT_EXPIRES_IN: z.string().min(1).default('7d'),
-    STORAGE_DIR: z
-      .string()
-      .min(1)
-      .default(process.env.VERCEL === '1' ? '/tmp/cad-files' : './storage/cad-files'),
+    JWT_VERIFY_MODE: z.enum(['jwks', 'hs256']).default('jwks'),
+    SUPABASE_JWKS_URL: optionalNonEmptyString,
+    SUPABASE_JWT_ISSUER: optionalNonEmptyString,
+    SUPABASE_JWT_AUDIENCE: z.string().min(1).default('authenticated'),
+    SUPABASE_JWT_SECRET: optionalSecretString,
+
     MAX_CAD_FILE_BYTES: z.coerce.number().int().positive().default(52428800),
     SIGNED_URL_TTL_SECONDS: z.coerce.number().int().positive().default(300),
 
@@ -60,13 +58,6 @@ const envSchema = z
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production') {
-      if (data.JWT_SECRET === DEV_DEFAULT_JWT_SECRET) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['JWT_SECRET'],
-          message: 'JWT_SECRET must be explicitly set to a strong secret in production',
-        });
-      }
       if (data.CORS_ORIGIN === '*') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -74,21 +65,34 @@ const envSchema = z
           message: 'CORS_ORIGIN cannot be "*" in production',
         });
       }
-      if (data.DB_USERNAME === 'root') {
+      if (data.JWT_VERIFY_MODE === 'hs256') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ['DB_USERNAME'],
-          message: 'DB_USERNAME cannot be "root" in production',
-        });
-      }
-      if (data.DB_PASSWORD === '') {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['DB_PASSWORD'],
-          message: 'DB_PASSWORD must be non-empty in production',
+          path: ['JWT_VERIFY_MODE'],
+          message: 'JWT_VERIFY_MODE cannot be "hs256" in production; use "jwks"',
         });
       }
     }
+
+    if (data.JWT_VERIFY_MODE === 'hs256') {
+      if (!data.SUPABASE_JWT_SECRET || data.SUPABASE_JWT_SECRET.length < 32) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['SUPABASE_JWT_SECRET'],
+          message:
+            'SUPABASE_JWT_SECRET must be at least 32 characters when JWT_VERIFY_MODE is "hs256"',
+        });
+      }
+    }
+  })
+  .transform((data) => {
+    const baseUrl = data.SUPABASE_URL.replace(/\/+$/, '');
+    return {
+      ...data,
+      SUPABASE_URL: baseUrl,
+      SUPABASE_JWKS_URL: data.SUPABASE_JWKS_URL ?? `${baseUrl}/auth/v1/.well-known/jwks.json`,
+      SUPABASE_JWT_ISSUER: data.SUPABASE_JWT_ISSUER ?? `${baseUrl}/auth/v1`,
+    };
   });
 
 export type Env = z.infer<typeof envSchema>;
